@@ -19,12 +19,13 @@ package fr.tylwen.satyria.dynashop.utils;
 
 import fr.tylwen.satyria.dynashop.DynaShopPlugin;
 import fr.tylwen.satyria.dynashop.data.param.DynaShopType;
+import fr.tylwen.satyria.dynashop.price.DynamicPrice;
 
 import net.brcdev.shopgui.ShopGuiPlusApi;
 
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
-// import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Optional;
 
@@ -43,24 +44,30 @@ public class PriceFormatter {
      */
     public String formatPrice(double price) {
         try {
+            // Round to 2 decimal places first to avoid excessive precision in display
+            price = Math.round(price * 100.0) / 100.0;
+
             // Récupérer les séparateurs depuis la configuration
-            int maximumFractionDigits = ShopGuiPlusApi.getPlugin().getConfigMain().getConfig().getInt("numberFormat.maximumFractionDigits", 8);
+            int maximumFractionDigits = ShopGuiPlusApi.getPlugin().getConfigMain().getConfig().getInt("numberFormat.maximumFractionDigits", 2);
             String decimalSeparator = ShopGuiPlusApi.getPlugin().getConfigMain().getConfig().getString("numberFormat.decimalSeparator", ".");
             String groupingSeparator = ShopGuiPlusApi.getPlugin().getConfigMain().getConfig().getString("numberFormat.groupingSeparator", ",");
             int minimumFractionDigits = ShopGuiPlusApi.getPlugin().getConfigMain().getConfig().getInt("numberFormat.minimumFractionDigits", 0);
             boolean hideFraction = ShopGuiPlusApi.getPlugin().getConfigMain().getConfig().getBoolean("numberFormat.hideFraction", true);
-            
+
+            // Cap maximum fraction digits at 2 for cleaner display
+            maximumFractionDigits = Math.min(maximumFractionDigits, 2);
+
             // Vérifier si le nombre est un entier et si hideFraction est activé
             boolean isInteger = (price == Math.floor(price)) && !Double.isInfinite(price);
-            
+
             // Configurer les symboles de formatage
             DecimalFormatSymbols symbols = new DecimalFormatSymbols();
             symbols.setDecimalSeparator(decimalSeparator.charAt(0));
             symbols.setGroupingSeparator(groupingSeparator.charAt(0));
-            
+
             // Créer un format adapté
             DecimalFormat df;
-            
+
             if (hideFraction && isInteger) {
                 // Aucune décimale pour les entiers quand hideFraction est activé
                 df = new DecimalFormat("#,##0", symbols);
@@ -72,10 +79,10 @@ public class PriceFormatter {
                 df.setMaximumFractionDigits(maximumFractionDigits);
                 df.setMinimumFractionDigits(minimumFractionDigits);
             }
-            
+
             // Activer le regroupement des chiffres
             df.setGroupingUsed(true);
-            
+
             return df.format(price);
         } catch (Exception e) {
             // En cas d'erreur, revenir à un format simple
@@ -107,13 +114,31 @@ public class PriceFormatter {
     }
     
     /**
+     * Loads a DynamicPrice using the same pipeline as actual transactions.
+     * This ensures PAPI placeholders show the same price as what the player pays.
+     */
+    private DynamicPrice loadDynamicPrice(String shopID, String itemID) {
+        try {
+            ItemStack itemStack = null;
+            try {
+                itemStack = ShopGuiPlusApi.getShop(shopID).getShopItem(itemID).getItem();
+            } catch (Exception e) {
+                // Ignore - itemStack may be null for some types
+            }
+            return plugin.getDynaShopListener().getOrLoadPrice(
+                null, shopID, itemID, itemStack, new HashSet<>(), new HashMap<>());
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
      * Obtient le prix selon le type spécifié.
      */
     public String getPriceByType(String shopID, String itemID, String priceType) {
         boolean useRecipe = plugin.getShopConfigManager().getTypeDynaShop(shopID, itemID).orElse(DynaShopType.NONE) == DynaShopType.RECIPE;
-        // boolean useRecipe = plugin.getShopConfigManager().resolveTypeDynaShop(shopID, itemID, priceType.equals("buy") || priceType.equals("buy_min") || priceType.equals("buy_max")) == DynaShopType.RECIPE;
         ItemStack itemStack = null;
-        
+
         if (useRecipe) {
             itemStack = ShopGuiPlusApi.getShop(shopID).getShopItem(itemID).getItem();
             if (itemStack == null) {
@@ -122,14 +147,10 @@ public class PriceFormatter {
         }
 
         switch (priceType) {
-            case "buy":
+            case "buy": {
                 if (useRecipe) {
-                    // Si c'est un DynaShop de type RECIPE, on utilise le prix de la recette
-                    // double recipePrice = plugin.getPriceRecipe().calculatePrice(shopID, itemID, itemStack, "buyPrice", new ArrayList<>());
-                    
-                    // Utiliser le cache pour récupérer le prix d'achat d'une recette
                     final ItemStack finalItem = itemStack;
-                    double recipePrice = plugin.getCalculatedPriceCache().get(shopID + ":" + itemID + ":buyPrice", 
+                    double recipePrice = plugin.getCalculatedPriceCache().get(shopID + ":" + itemID + ":buyPrice",
                         () -> plugin.getPriceRecipe().calculatePrice(shopID, itemID, finalItem, "buyPrice", new HashSet<>()));
 
                     if (recipePrice >= 0) {
@@ -137,130 +158,145 @@ public class PriceFormatter {
                     }
                 }
 
-                // Priorité à la base de données
-                Optional<Double> buyPrice = plugin.getStorageManager().getBuyPrice(shopID, itemID);
-                if (buyPrice.isPresent()) {
-                    return formatPrice(buyPrice.get());
+                // Use the full DynamicPrice loading pipeline (same as transactions)
+                DynamicPrice price = loadDynamicPrice(shopID, itemID);
+                if (price != null && price.getBuyPrice() >= 0) {
+                    return formatPrice(price.getBuyPrice());
                 }
-                
+
                 // Fallback sur les fichiers de configuration
                 Optional<Double> configBuyPrice = plugin.getShopConfigManager().getItemValue(shopID, itemID, "buyPrice", Double.class);
                 if (configBuyPrice.isPresent()) {
                     return formatPrice(configBuyPrice.get());
                 }
-                
-                return "N/A";
-                
-            case "sell":
-                if (useRecipe) {
-                    // Si c'est un DynaShop de type RECIPE, on utilise le prix de la recette
-                    // double recipePrice = plugin.getPriceRecipe().calculatePrice(shopID, itemID, itemStack, "sellPrice", new ArrayList<>());
 
+                return "N/A";
+            }
+
+            case "sell": {
+                if (useRecipe) {
                     final ItemStack finalItem = itemStack;
-                    double recipePrice = plugin.getCalculatedPriceCache().get(shopID + ":" + itemID + ":sellPrice", 
+                    double recipePrice = plugin.getCalculatedPriceCache().get(shopID + ":" + itemID + ":sellPrice",
                         () -> plugin.getPriceRecipe().calculatePrice(shopID, itemID, finalItem, "sellPrice", new HashSet<>()));
                     if (recipePrice >= 0) {
                         return formatPrice(recipePrice);
                     }
                 }
 
-                // Priorité à la base de données
-                Optional<Double> sellPrice = plugin.getStorageManager().getSellPrice(shopID, itemID);
-                if (sellPrice.isPresent()) {
-                    return formatPrice(sellPrice.get());
+                // Use the full DynamicPrice loading pipeline (same as transactions)
+                DynamicPrice price = loadDynamicPrice(shopID, itemID);
+                if (price != null && price.getSellPrice() >= 0) {
+                    return formatPrice(price.getSellPrice());
                 }
-                
+
                 // Fallback sur les fichiers de configuration
                 Optional<Double> configSellPrice = plugin.getShopConfigManager().getItemValue(shopID, itemID, "sellPrice", Double.class);
                 if (configSellPrice.isPresent()) {
                     return formatPrice(configSellPrice.get());
                 }
-                
+
                 return "N/A";
+            }
                 
-            case "buy_min":
+            case "buy_min": {
                 if (useRecipe) {
-                    // Si c'est un DynaShop de type RECIPE, on utilise le prix de la recette
-                    // double recipePrice = plugin.getPriceRecipe().calculatePrice(shopID, itemID, itemStack, "buyDynamic.min", new ArrayList<>());
-                    // double recipePrice = plugin.getCachedRecipePrice(shopID, itemID, "buyDynamic.min");
                     final ItemStack finalItem = itemStack;
-                    double recipePrice = plugin.getCalculatedPriceCache().get(shopID + ":" + itemID + ":buyDynamic.min", 
+                    double recipePrice = plugin.getCalculatedPriceCache().get(shopID + ":" + itemID + ":buyDynamic.min",
                         () -> plugin.getPriceRecipe().calculatePrice(shopID, itemID, finalItem, "buyDynamic.min", new HashSet<>()));
                     if (recipePrice >= 0) {
                         return formatPrice(recipePrice);
                     }
                 }
-                
+
+                // Use DynamicPrice pipeline for min price
+                DynamicPrice price = loadDynamicPrice(shopID, itemID);
+                if (price != null && price.getMinBuyPrice() >= 0) {
+                    return formatPrice(price.getMinBuyPrice());
+                }
+
                 // Fallback sur les fichiers de configuration
-                Optional<Double> configBuyMinPrice = plugin.getShopConfigManager().getItemValue(shopID, itemID, "buyMinPrice", Double.class);
+                Optional<Double> configBuyMinPrice = plugin.getShopConfigManager().getItemValue(shopID, itemID, "buyDynamic.min", Double.class);
                 if (configBuyMinPrice.isPresent()) {
                     return formatPrice(configBuyMinPrice.get());
                 }
-                
-                return "N/A";
 
-            case "sell_min":
+                return "N/A";
+            }
+
+            case "sell_min": {
                 if (useRecipe) {
-                    // Si c'est un DynaShop de type RECIPE, on utilise le prix de la recette
-                    // double recipePrice = plugin.getPriceRecipe().calculatePrice(shopID, itemID, itemStack, "sellDynamic.min", new ArrayList<>());
-                    // double recipePrice = plugin.getCachedRecipePrice(shopID, itemID, "sellDynamic.min");
                     final ItemStack finalItem = itemStack;
-                    double recipePrice = plugin.getCalculatedPriceCache().get(shopID + ":" + itemID + ":sellDynamic.min", 
+                    double recipePrice = plugin.getCalculatedPriceCache().get(shopID + ":" + itemID + ":sellDynamic.min",
                         () -> plugin.getPriceRecipe().calculatePrice(shopID, itemID, finalItem, "sellDynamic.min", new HashSet<>()));
                     if (recipePrice >= 0) {
                         return formatPrice(recipePrice);
                     }
                 }
-                
+
+                // Use DynamicPrice pipeline for min price
+                DynamicPrice price = loadDynamicPrice(shopID, itemID);
+                if (price != null && price.getMinSellPrice() >= 0) {
+                    return formatPrice(price.getMinSellPrice());
+                }
+
                 // Fallback sur les fichiers de configuration
-                Optional<Double> configSellMinPrice = plugin.getShopConfigManager().getItemValue(shopID, itemID, "sellMinPrice", Double.class);
+                Optional<Double> configSellMinPrice = plugin.getShopConfigManager().getItemValue(shopID, itemID, "sellDynamic.min", Double.class);
                 if (configSellMinPrice.isPresent()) {
                     return formatPrice(configSellMinPrice.get());
                 }
-                
-                return "N/A";
 
-            case "buy_max":
+                return "N/A";
+            }
+
+            case "buy_max": {
                 if (useRecipe) {
-                    // Si c'est un DynaShop de type RECIPE, on utilise le prix de la recette
-                    // double recipePrice = plugin.getPriceRecipe().calculatePrice(shopID, itemID, itemStack, "buyDynamic.max", new ArrayList<>());
-                    // double recipePrice = plugin.getCachedRecipePrice(shopID, itemID, "buyDynamic.max");
                     final ItemStack finalItem = itemStack;
-                    double recipePrice = plugin.getCalculatedPriceCache().get(shopID + ":" + itemID + ":buyDynamic.max", 
+                    double recipePrice = plugin.getCalculatedPriceCache().get(shopID + ":" + itemID + ":buyDynamic.max",
                         () -> plugin.getPriceRecipe().calculatePrice(shopID, itemID, finalItem, "buyDynamic.max", new HashSet<>()));
                     if (recipePrice >= 0) {
                         return formatPrice(recipePrice);
                     }
                 }
-                
+
+                // Use DynamicPrice pipeline for max price
+                DynamicPrice price = loadDynamicPrice(shopID, itemID);
+                if (price != null && price.getMaxBuyPrice() >= 0) {
+                    return formatPrice(price.getMaxBuyPrice());
+                }
+
                 // Fallback sur les fichiers de configuration
-                Optional<Double> configBuyMaxPrice = plugin.getShopConfigManager().getItemValue(shopID, itemID, "buyMaxPrice", Double.class);
+                Optional<Double> configBuyMaxPrice = plugin.getShopConfigManager().getItemValue(shopID, itemID, "buyDynamic.max", Double.class);
                 if (configBuyMaxPrice.isPresent()) {
                     return formatPrice(configBuyMaxPrice.get());
                 }
-                
-                return "N/A";
 
-            case "sell_max":
+                return "N/A";
+            }
+
+            case "sell_max": {
                 if (useRecipe) {
-                    // Si c'est un DynaShop de type RECIPE, on utilise le prix de la recette
-                    // double recipePrice = plugin.getPriceRecipe().calculatePrice(shopID, itemID, itemStack, "sellDynamic.max", new ArrayList<>());
-                    // double recipePrice = plugin.getCachedRecipePrice(shopID, itemID, "sellDynamic.max");
                     final ItemStack finalItem = itemStack;
-                    double recipePrice = plugin.getCalculatedPriceCache().get(shopID + ":" + itemID + ":sellDynamic.max", 
+                    double recipePrice = plugin.getCalculatedPriceCache().get(shopID + ":" + itemID + ":sellDynamic.max",
                         () -> plugin.getPriceRecipe().calculatePrice(shopID, itemID, finalItem, "sellDynamic.max", new HashSet<>()));
                     if (recipePrice >= 0) {
                         return formatPrice(recipePrice);
                     }
                 }
-                
+
+                // Use DynamicPrice pipeline for max price
+                DynamicPrice price = loadDynamicPrice(shopID, itemID);
+                if (price != null && price.getMaxSellPrice() >= 0) {
+                    return formatPrice(price.getMaxSellPrice());
+                }
+
                 // Fallback sur les fichiers de configuration
-                Optional<Double> configSellMaxPrice = plugin.getShopConfigManager().getItemValue(shopID, itemID, "sellMaxPrice", Double.class);
+                Optional<Double> configSellMaxPrice = plugin.getShopConfigManager().getItemValue(shopID, itemID, "sellDynamic.max", Double.class);
                 if (configSellMaxPrice.isPresent()) {
                     return formatPrice(configSellMaxPrice.get());
                 }
-                
+
                 return "N/A";
+            }
             
             default:
                 return "N/A";
